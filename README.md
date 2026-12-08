@@ -1,16 +1,5 @@
 # msigner: Ordinals Atomic Swap PSBT Signer
 
-> [!WARNING]
-> **Deprecated. Do not use.** This package is no longer maintained and has known bugs that lose funds or misroute ordinals:
->
-> - **Buyer overpays.** The seller's input value isn't counted in the buying PSBT (single and batch), so the buyer's change is short by the ordinal output's value, which goes to miners.
-> - **Batch buy can misroute ordinals.** The consolidated dummy output is fixed at 600 sats per dummy instead of the dummies' real total. Dummies above 600 sats shift every later output, so a seller's inscription or rare sat can land in the wrong output, such as another seller's payment.
-> - **No asset checks.** Dummy selection, payment selection and dummy creation don't check UTXOs for inscriptions, runes or rare sats, so a buyer's assets can be spent as payment.
-> - **No merge verification.** The seller's signed input is copied into the buying PSBT without checking it matches the listing.
-> - **Batch taker fee hard-coded.** The batch platform fee is fixed at 1% taker and ignores `takerFeeBp`.
->
-> Existing versions stay installable but are marked deprecated on npm.
-
 _This fork removes full-node dependency and process.env for more portable usage._ 
 
 ## Quick Start
