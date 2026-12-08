@@ -6,6 +6,31 @@ _This fork removes full-node dependency and process.env for more portable usage.
 - There is no quick start. It's a rabbit hole. There are many things you need to handle when building listing/purchase psbt.
 - `npm i @jackieeth/msigner`, published at [NPM](https://www.npmjs.com/package/@jackieeth/msigner) and [Github](https://github.com/jackieeth/msigner)
 
+## Upgrading to 2.0
+
+2.0 fixes bugs that could lose funds or send ordinals to the wrong output. Upgrade from 1.x.
+
+**Fixed**
+- **Buyer overpaid the miner fee.** The seller's input wasn't counted when sizing the buyer's change, so the ordinal output's value went to miners on every purchase (single and batch).
+- **Batch buy could misroute ordinals.** The consolidated dummy output was fixed at 600 sats per dummy instead of the dummies' real total. Dummies above 600 sats shifted every later output, so an inscription or rare sat could land in the wrong output.
+- **Stale `outputValue` could misroute ordinals.** The buyer's ordinal output is sized from `ordItem.outputValue`. It must now equal the UTXO being sold, or building the PSBT throws.
+- **Merge didn't check the seller.** `mergeSignedBuyingPSBTBase64` now verifies the seller's `SIGHASH_SINGLE|ANYONECANPAY` signature (P2TR, P2WPKH, P2SH-P2WPKH) and that it spends and pays exactly what the buying PSBT expects.
+- **Batch taker fee was hard-coded at 1%.** It now uses `buyer.takerFeeBp`.
+
+**Added**
+- `mergeSignedBatchBuyingPSBTBase64(signedListings, signedBuyingPSBT)`, with the same checks for each seller.
+- `createOrdSpendableCheck(ordUrl)`: a spendable check backed by an ord server run with `--index-sats`. It rejects outputs that ord hasn't indexed or that hold inscriptions, runes or rare sats.
+
+**Breaking changes**
+- Every function that picks buyer UTXOs requires an `isSpendable` check: `selectDummyUTXOs`, `selectPaymentUTXOs`, `generateUnsignedCreateDummyUtxoPSBTBase64` and `generateUnsignedDummiesUtxoPSBTBase64`. In the last one it comes before `numberOfDummies`. Without the check, inscriptions and rare sats could be spent as payment. If the check throws, the call fails instead of guessing.
+
+  ```ts
+  const isSpendable = createOrdSpendableCheck('http://127.0.0.1');
+  const dummies = await BuyerSigner.selectDummyUTXOs(utxos, isSpendable);
+  ```
+- Insufficient funds when buying throws `InvalidArgumentError` instead of a string.
+- Merging throws `InvalidArgumentError` for a seller PSBT that fails the checks.
+
 ## How to build this npm module
 - `npm run build`
 - `npm login` (need a NPM account)
@@ -41,9 +66,8 @@ As a buyer:
 - Sign a full PSBT using the `SIGHASH_DEFAULT` with all the information available to the buyer, except the seller signature (i.e. finalScriptWitness).
 
 As a platform combiner
-- Verify seller signature
+- Merge seller and buyer signatures (`mergeSignedBuyingPSBTBase64` verifies the seller signature)
 - Verify buyer signature
-- Merge seller and buyer signatures
 - Finalize and run mempool acceptance test
 - Broadcast the tx
 
@@ -54,7 +78,7 @@ To develop msigner, simply clone the repository and follow these steps:
 
 1. Install the required dependencies by running `npm install`.
 2. Build the library by running `npm run build`.
-3. Run the tests to ensure everything is working correctly by running `npm test`. More unit tests are coming!
+3. Run the tests with `npm test`. They run offline: chain and fee lookups are stubbed.
 
 ## License
 Apache 2.0

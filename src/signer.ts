@@ -11,6 +11,8 @@ import {
   DUMMY_UTXO_VALUE,
   // ORDINALS_POSTAGE_VALUE,
 } from './constant';
+import { requireSpendableCheck, SpendableCheck } from './spendable';
+import { mergeSellerInput } from './verify';
 import {
   generateTxidFromHash,
   isP2SHAddress,
@@ -113,18 +115,21 @@ export namespace BuyerSigner {
   /**
    * Selects dummy UTXOs for the buyer.
    * @param utxos The available UTXOs to select from.
+   * @param isSpendable Rejects UTXOs holding inscriptions, runes or rare sats.
    * @returns An array of selected dummy UTXOs or null if not enough found.
    */
   export async function selectDummyUTXOs(
     utxos: AddressTxsUtxo[],
+    isSpendable: SpendableCheck,
   ): Promise<utxo[] | null> {
+    const spendable = requireSpendableCheck(isSpendable);
     const result = [];
     for (const utxo of utxos) {
       // Never spend a utxo that contains an inscription for cardinal purposes
-
       if (
         utxo.value >= DUMMY_UTXO_MIN_VALUE &&
-        utxo.value <= DUMMY_UTXO_MAX_VALUE
+        utxo.value <= DUMMY_UTXO_MAX_VALUE &&
+        (await spendable(utxo))
       ) {
         result.push((await mapUtxos([utxo]))[0]);
         if (result.length === 2) return result;
@@ -140,6 +145,8 @@ export namespace BuyerSigner {
    * @param amount The total amount to cover (including fees).
    * @param vinsLength The number of input UTXOs.
    * @param voutsLength The number of output UTXOs.
+   * @param feeRateTier The mempool.space fee tier to estimate with.
+   * @param isSpendable Rejects UTXOs holding inscriptions, runes or rare sats.
    * @returns The selected UTXOs.
    */
   export async function selectPaymentUTXOs(
@@ -148,7 +155,9 @@ export namespace BuyerSigner {
     vinsLength: number,
     voutsLength: number,
     feeRateTier: string,
+    isSpendable: SpendableCheck,
   ) {
+    const spendable = requireSpendableCheck(isSpendable);
     const selectedUtxos = [];
     let selectedAmount = 0;
 
@@ -159,6 +168,7 @@ export namespace BuyerSigner {
 
     for (const utxo of utxos) {
       // Never spend a utxo that contains an inscription for cardinal purposes
+      if (!(await spendable(utxo))) continue;
 
       selectedUtxos.push(utxo);
       selectedAmount += utxo.value;
@@ -209,12 +219,26 @@ Needed:       ${satToBtc(amount)} BTC`);
       }
     }
 
+    const prevout = tx.outs[parseInt(ordinalUtxoVout)];
+    if (!prevout) {
+      throw new InvalidArgumentError(
+        `Seller output ${listing.seller.ordItem.output} does not exist`,
+      );
+    }
+    // The buyer's ordinal output is sized from outputValue. If it differs from the
+    // UTXO being sold, the sats shift and the ordinal lands in the wrong output.
+    if (prevout.value !== listing.seller.ordItem.outputValue) {
+      throw new InvalidArgumentError(
+        `Listing outputValue ${listing.seller.ordItem.outputValue} does not match the seller UTXO value ${prevout.value}`,
+      );
+    }
+
     const sellerInput: any = {
       hash: ordinalUtxoTxId,
       index: parseInt(ordinalUtxoVout),
       // nonWitnessUtxo: tx.toBuffer(), // this is not needed for taproot ord address
       // No problem in always adding a witnessUtxo here
-      witnessUtxo: tx.outs[parseInt(ordinalUtxoVout)],
+      witnessUtxo: prevout,
     };
     // If taproot is used, we need to add the internal key
     if (listing.seller.tapInternalKey) {
@@ -324,6 +348,8 @@ Needed:       ${satToBtc(amount)} BTC`);
     );
 
     psbt.addInput(sellerInput);
+    // Pays for the ordinal output above. Leaving it out burns it as miner fee.
+    totalInput += sellerInput.witnessUtxo.value;
     inputAddresses.push(listing.seller.sellerOrdAddress);
     psbt.addOutput(sellerOutput);
     outputAddresses.push(listing.seller.sellerReceiveAddress);
@@ -416,10 +442,10 @@ Needed:       ${satToBtc(amount)} BTC`);
     console.log(`Total input: ${totalInput}, total output: ${totalOutput}, fee: ${fee}, change: ${changeValue}`);
 
     if (changeValue < 0) {
-      throw `Your wallet address doesn't have enough funds to buy this inscription.
+      throw new InvalidArgumentError(`Your wallet address doesn't have enough funds to buy this inscription.
 Price:      ${satToBtc(listing.seller.price)} BTC
 Required:   ${satToBtc(totalOutput + fee)} BTC
-Missing:    ${satToBtc(-changeValue)} BTC`;
+Missing:    ${satToBtc(-changeValue)} BTC`);
     }
 
     // Change utxo
@@ -485,11 +511,10 @@ Missing:    ${satToBtc(-changeValue)} BTC`;
 
     if (buyerPaymentTotal < totalPrice) {
       throw new InvalidArgumentError(
-        `Your wallet address doesn't have enough funds to buy these inscriptions. 
+        `Your wallet address doesn't have enough funds to buy these inscriptions.
 Price:      ${satToBtc(totalPrice)} BTC
-Required:   ${satToBtc(buyerPaymentTotal)} BTC
-Missing:    ${satToBtc(buyerPaymentTotal - totalPrice)} BTC
-        `,
+Available:  ${satToBtc(buyerPaymentTotal)} BTC
+Missing:    ${satToBtc(totalPrice - buyerPaymentTotal)} BTC`,
       );
     }
 
@@ -502,6 +527,7 @@ Missing:    ${satToBtc(buyerPaymentTotal - totalPrice)} BTC
     const psbt = new bitcoin.Psbt({ network });
 
     let totalInput = 0;
+    let totalDummyInput = 0;
     const inputAddresses = [];
     const outputAddresses = [];
 
@@ -537,14 +563,17 @@ Missing:    ${satToBtc(buyerPaymentTotal - totalPrice)} BTC
           ...p2shInputRedeemScript,
         });
         totalInput += dummyUtxo.value;
+        totalDummyInput += dummyUtxo.value;
         inputAddresses.push(buyer.buyerAddress);
       }
     }
 
-    // Add output 0, sum of dummy utxos for safe purchase
+    // Add output 0, sum of dummy utxos for safe purchase. It must equal the dummy
+    // inputs exactly: any difference shifts every later output, moving the sellers'
+    // ordinals into the wrong outputs.
     psbt.addOutput({
       address: buyer.buyerAddress, // use buyer's btc payment address for receiving dummies to reduce total price required
-      value: DUMMY_UTXO_MIN_VALUE * requiredDummyUTXOs, // 1 + len(listings) dummy utxos
+      value: totalDummyInput,
     });
     outputAddresses.push(buyer.buyerAddress);
 
@@ -564,6 +593,8 @@ Missing:    ${satToBtc(buyerPaymentTotal - totalPrice)} BTC
 
       psbt.addInput(sellerInput);
       psbt.addOutput(sellerOutput);
+      // Pays for the ordinal output above. Leaving it out burns it as miner fee.
+      totalInput += sellerInput.witnessUtxo.value;
       inputAddresses.push(listing.seller.sellerOrdAddress);
       outputAddresses.push(listing.seller.sellerReceiveAddress);
     }
@@ -608,7 +639,9 @@ Missing:    ${satToBtc(buyerPaymentTotal - totalPrice)} BTC
     for (const listing of listings) {
       platformFeeValue +=
         Math.floor(
-          (listing.seller.price * (1 + listing.seller.makerFeeBp)) / 100,
+          (listing.seller.price *
+            (buyer.takerFeeBp + listing.seller.makerFeeBp)) /
+            100,
         ) || 0;
     }
 
@@ -643,10 +676,10 @@ Missing:    ${satToBtc(buyerPaymentTotal - totalPrice)} BTC
     const changeValue = totalInput - totalOutput - fee;
 
     if (changeValue < 0) {
-      throw `Your wallet address doesn't have enough funds to buy this inscription.
+      throw new InvalidArgumentError(`Your wallet address doesn't have enough funds to buy these inscriptions.
 Price:      ${satToBtc(totalPrice)} BTC
 Required:   ${satToBtc(totalOutput + fee)} BTC
-Missing:    ${satToBtc(-changeValue)} BTC`;
+Missing:    ${satToBtc(-changeValue)} BTC`);
     }
 
     // Change utxo
@@ -676,6 +709,11 @@ Missing:    ${satToBtc(-changeValue)} BTC`;
 
   /**
    * Merges the signed listing PSBT with the signed buying PSBT.
+   *
+   * The seller's PSBT is checked first: a valid SIGHASH_SINGLE|ANYONECANPAY
+   * signature from the owner of the listed output, spending the same output and
+   * paying the same seller output as the buying PSBT. Throws InvalidArgumentError
+   * otherwise.
    * @param signedListingPSBTBase64 The base64 encoded signed listing PSBT.
    * @param signedBuyingPSBTBase64 The base64 encoded signed buying PSBT.
    * @returns The merged PSBT as a base64 encoded string.
@@ -684,15 +722,39 @@ Missing:    ${satToBtc(-changeValue)} BTC`;
     signedListingPSBTBase64: string,
     signedBuyingPSBTBase64: string,
   ): string {
-    const sellerSignedPsbt = bitcoin.Psbt.fromBase64(signedListingPSBTBase64);
     const buyerSignedPsbt = bitcoin.Psbt.fromBase64(signedBuyingPSBTBase64);
+    mergeSellerInput(
+      buyerSignedPsbt,
+      BUYING_PSBT_SELLER_SIGNATURE_INDEX,
+      signedListingPSBTBase64,
+    );
+    return buyerSignedPsbt.toBase64();
+  }
 
-    (buyerSignedPsbt.data.globalMap.unsignedTx as any).tx.ins[
-      BUYING_PSBT_SELLER_SIGNATURE_INDEX
-    ] = (sellerSignedPsbt.data.globalMap.unsignedTx as any).tx.ins[0];
-    buyerSignedPsbt.data.inputs[BUYING_PSBT_SELLER_SIGNATURE_INDEX] =
-      sellerSignedPsbt.data.inputs[0];
-
+  /**
+   * Merges each seller's signed listing PSBT into a signed batch buying PSBT made
+   * by generateUnsignedBatchBuyingPSBTBase64, checking each as
+   * mergeSignedBuyingPSBTBase64 does.
+   * @param signedListingPSBTBase64s The sellers' signed listing PSBTs, in the same
+   * order as the listings passed to generateUnsignedBatchBuyingPSBTBase64.
+   * @param signedBuyingPSBTBase64 The base64 encoded signed batch buying PSBT.
+   * @returns The merged PSBT as a base64 encoded string.
+   */
+  export function mergeSignedBatchBuyingPSBTBase64(
+    signedListingPSBTBase64s: string[],
+    signedBuyingPSBTBase64: string,
+  ): string {
+    if (signedListingPSBTBase64s.length < 2) {
+      throw new InvalidArgumentError('At least two listings are required');
+    }
+    const buyerSignedPsbt = bitcoin.Psbt.fromBase64(signedBuyingPSBTBase64);
+    // Inputs: 1 + n dummies, then the n sellers. Outputs: the dummy total, n
+    // ordinals, then the n seller payments, so each seller's input and output
+    // share an index.
+    const firstSellerIndex = 1 + signedListingPSBTBase64s.length;
+    signedListingPSBTBase64s.forEach((signedListing, i) =>
+      mergeSellerInput(buyerSignedPsbt, firstSellerIndex + i, signedListing),
+    );
     return buyerSignedPsbt.toBase64();
   }
 
@@ -702,6 +764,7 @@ Missing:    ${satToBtc(-changeValue)} BTC`;
    * @param buyerPublicKey The public key of the buyer.
    * @param unqualifiedUtxos The unqualified UTXOs available for use.
    * @param feeRateTier The fee rate tier to use for the transaction.
+   * @param isSpendable Rejects UTXOs holding inscriptions, runes or rare sats.
    * @returns The base64 encoded unsigned PSBT.
    */
   export async function generateUnsignedCreateDummyUtxoPSBTBase64(
@@ -709,22 +772,19 @@ Missing:    ${satToBtc(-changeValue)} BTC`;
     buyerPublicKey: string | undefined,
     unqualifiedUtxos: AddressTxsUtxo[],
     feeRateTier: string,
-    // itemProvider: ItemProvider,
+    isSpendable: SpendableCheck,
   ): Promise<string> {
+    const spendable = requireSpendableCheck(isSpendable);
     const psbt = new bitcoin.Psbt({ network });
-    const [mappedUnqualifiedUtxos, recommendedFee] = await Promise.all([
-      mapUtxos(unqualifiedUtxos),
-      getFees(feeRateTier),
-    ]);
+    const recommendedFee = await getFees(feeRateTier);
 
     // Loop the unqualified utxos until we have enough to create a dummy utxo
     let totalValue = 0;
     let paymentUtxoCount = 0;
-    for (const utxo of mappedUnqualifiedUtxos) {
-      //// TODO: check inscription AND rare sats
-      // if (await doesUtxoContainInscriptionOrRareSats(utxo, itemProvider)) {
-      //   continue;
-      // }
+    for (const candidate of unqualifiedUtxos) {
+      // Never turn an inscription, rune or rare sat into a dummy
+      if (!(await spendable(candidate))) continue;
+      const [utxo] = await mapUtxos([candidate]);
 
       const input: any = {
         hash: utxo.txid,
@@ -798,6 +858,9 @@ Missing:    ${satToBtc(-changeValue)} BTC`;
    * @param buyerPublicKey The public key of the buyer.
    * @param unqualifiedUtxos The unqualified UTXOs available for use.
    * @param feeRateTier The fee rate tier to use for the transaction.
+   * @param isSpendable Rejects UTXOs holding inscriptions, runes or rare sats.
+   * @param numberOfDummies How many dummy outputs to create.
+   * @param customOpReturnText Optional text for an OP_RETURN output.
    * @returns The base64 encoded unsigned PSBT.
    */
   export async function generateUnsignedDummiesUtxoPSBTBase64(
@@ -805,19 +868,21 @@ Missing:    ${satToBtc(-changeValue)} BTC`;
     buyerPublicKey: string | undefined,
     unqualifiedUtxos: AddressTxsUtxo[],
     feeRateTier: string,
+    isSpendable: SpendableCheck,
     numberOfDummies: number = 8,
     customOpReturnText?: string,
   ): Promise<string> {
+    const spendable = requireSpendableCheck(isSpendable);
     const psbt = new bitcoin.Psbt({ network });
-    const [mappedUnqualifiedUtxos, recommendedFee] = await Promise.all([
-      mapUtxos(unqualifiedUtxos),
-      getFees(feeRateTier),
-    ]);
+    const recommendedFee = await getFees(feeRateTier);
 
     // Loop the unqualified utxos until we have enough to create a dummy utxo
     let totalValue = 0;
     let paymentUtxoCount = 0;
-    for (const utxo of mappedUnqualifiedUtxos) {
+    for (const candidate of unqualifiedUtxos) {
+      // Never turn an inscription, rune or rare sat into a dummy
+      if (!(await spendable(candidate))) continue;
+      const [utxo] = await mapUtxos([candidate]);
       const input: any = {
         hash: utxo.txid,
         index: utxo.vout,
